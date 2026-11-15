@@ -5,6 +5,10 @@ import neopixel
 import os
 import time
 from records import Records
+try:
+    from rp2 import bootsel_button as read_reset_button
+except ImportError:
+    read_reset_button = None
 
 # ==========================================
 # RING THE BULL - Pico W
@@ -131,6 +135,7 @@ WAIT_RESET = 4
 WAIT_RELEASE = 5
 COMPLETE = 6
 GAME_SHOTS = 21
+HISTORY_LIMIT = 128
 
 STATE_NAMES = {
     READY: "READY",
@@ -150,6 +155,8 @@ throws = 0
 hits = 0
 misses = 0
 history = []
+record_history = []
+interrupted_update = False
 last_completed = None
 previous_completed = None
 completed_held = False
@@ -167,13 +174,12 @@ unhook_candidate_since = None
 
 throw_started = None
 
-score_boot = __import__("binascii").hexlify(os.urandom(8)).decode()
-score_event = 0
-score_sound = None
 last_event = "SYSTEM READY"
 last_cap = None
 cap_baseline = None  # Diagnostic idle estimate only; never used for scoring.
 last_contact = False
+attract_latched = False
+last_resolution = None
 
 now = time.ticks_ms()
 
@@ -200,6 +206,31 @@ reset_armed = True
 led.off()
 pixels.fill(OFF)
 pixels.write()
+
+
+# BOOTSEL is read only between complete sensor samples, never during RC timing.
+button_raw = False
+button_stable = False
+button_changed = time.ticks_ms()
+
+
+def poll_reset_button(now):
+    global read_reset_button, button_raw, button_stable, button_changed
+    if read_reset_button is None:
+        return
+    try:
+        pressed = bool(read_reset_button())
+    except Exception as exc:
+        print("BOOTSEL reset unavailable:", exc)
+        read_reset_button = None
+        return
+    if pressed != button_raw:
+        button_raw = pressed
+        button_changed = now
+    if pressed != button_stable and time.ticks_diff(now, button_changed) >= 60:
+        button_stable = pressed
+        if pressed:
+            reset_game(flash=False, attract=True)
 
 
 # ==========================================
@@ -273,8 +304,8 @@ def grab_confirmed(cap, now):
 # RESET HANDLING
 # ==========================================
 
-def reset_game(flash=True, preserve_records=True):
-    global throws, hits, misses, history
+def reset_game(flash=True, preserve_records=True, attract=False):
+    global throws, hits, misses, history, record_history, interrupted_update
     global state, hooked, completed_held
     global touch_candidate_since, touch_last_high, touch_high_count
     global last_contact_time
@@ -285,8 +316,10 @@ def reset_game(flash=True, preserve_records=True):
     global reset_tap_count, reset_first_tap
     global reset_contact_since, reset_release_since
     global reset_contact_latched, reset_armed
-    global attract_position, attract_color_index
+    global attract_position, attract_color_index, attract_latched, last_resolution
 
+    attract_latched = attract
+    last_resolution = None
     if preserve_records:
         records.reset()
 
@@ -294,6 +327,8 @@ def reset_game(flash=True, preserve_records=True):
     hits = 0
     misses = 0
     history = []
+    record_history = []
+    interrupted_update = False
 
     state = WAIT_RELEASE
     hooked = False
@@ -436,10 +471,10 @@ def update_pixels(now):
 
     # Finished throws: locked green (hit) / red (miss)
     for i, result in enumerate(history):
-        pixels[i % SCORE_PIXELS] = GREEN if result else RED
+        pixels[(hits + misses - len(history) + i) % SCORE_PIXELS] = GREEN if result else RED
 
     # The next score location shows the live status
-    slot = len(history) % SCORE_PIXELS
+    slot = (hits + misses) % SCORE_PIXELS
 
     if state == IN_FLIGHT:
         pixels[slot] = BLUE
@@ -467,6 +502,11 @@ def scale_color(rgb, brightness):
     return tuple(
         int(c * brightness) for c in rgb
     )
+
+
+def is_attracting(now):
+    return state in (READY, WAIT_RELEASE, WAIT_RESET) and (
+        attract_latched or time.ticks_diff(now, last_activity) >= ATTRACT_IDLE_MS)
 
 
 def update_attract(now):
@@ -617,12 +657,13 @@ def web_status():
     return {
         "hits": hits, "misses": misses, "throws": throws,
         "state": STATE_NAMES[state], "history": history,
-        "hook": last_contact, "complete": len(history) == GAME_SHOTS,
-        "score_event": score_event, "score_sound": score_sound, "score_boot": score_boot,
+        "hook": last_contact, "complete": hits + misses >= GAME_SHOTS,
+        "continuous": True, "history_start": hits + misses - len(history),
         "last_completed": last_completed,
         "best": records.values[0], "longest_streak": records.values[1],
         "records_error": records.error,
         "can_undo": bool(history) and state != IN_FLIGHT,
+        "attract": is_attracting(time.ticks_ms()),
     }
 
 
@@ -632,46 +673,45 @@ def sensor_status():
         "delta": None if last_cap is None or cap_baseline is None else last_cap - cap_baseline,
         "grab_threshold": GRAB_THRESHOLD, "release_threshold": RELEASE_THRESHOLD,
         "grabbed": state == HELD or (state == COMPLETE and completed_held),
-        "hook_contact": last_contact,
+        "hook_contact": last_contact, "hooked": hooked,
+        "state": STATE_NAMES[state], "last_event": last_event,
+        "last_resolution": last_resolution,
+        "flight_ms": time.ticks_diff(time.ticks_ms(), throw_started) if state == IN_FLIGHT else None,
+        "grab_candidate_hits": touch_high_count if touch_candidate_since is not None else 0,
     }
 
 
 def web_action(action):
-    global history, throws, hits, misses, last_completed
+    global history, throws, hits, misses, last_completed, record_history
     if action == 'reset':
         reset_game(flash=False)
         return True
     if action != 'undo' or not history or state == IN_FLIGHT:
         return False
-    if len(history) == GAME_SHOTS:
+    resolved = hits + misses
+    if resolved == GAME_SHOTS:
         last_completed = previous_completed
+    removed = history[-1]
     shortened = history[:-1]
-    # Reuse the existing reset trackers; preserve the prior-games record baseline.
+    counts = (throws - 1, hits - int(removed), misses - int(not removed))
+    checkpoint = record_history[:]
     reset_game(flash=False, preserve_records=False)
     history = shortened
-    throws = len(history)
-    hits = sum(history)
-    misses = throws - hits
-    records.observe(history, save=True)
+    throws, hits, misses = counts
+    record_history = history[:] if hits + misses < GAME_SHOTS else checkpoint
+    records.observe(record_history, save=True)
     return True
 
 
 ota_bench = False
 
 def ota_idle():
-    # Staging may continue through unconfirmed capacitance spikes, but never
-    # through a confirmed grab, flight, contact, partial game, or sensor timeout.
-    return (state in (READY, WAIT_RELEASE, COMPLETE) and (not history or len(history) == GAME_SHOTS)
-            and not last_contact and not hooked and not completed_held
-            and (last_cap is not None or (ota_bench and not history)))
+    # Explicit user policy: authenticated updates are allowed at any time.
+    return True
 
 
 def ota_safe():
-    return (state in (READY, WAIT_RELEASE, COMPLETE) and (not history or len(history) == GAME_SHOTS)
-            and not last_contact and not hooked and not completed_held
-            and touch_candidate_since is None
-            and ((last_cap is not None and last_cap <= RELEASE_THRESHOLD)
-                 or (ota_bench and last_cap is None and not history)))
+    return True
 
 
 def ota_checkpoint():
@@ -681,7 +721,8 @@ def ota_checkpoint():
     if records.pending or records.error:
         raise OSError('Records checkpoint failed')
     atomic_json('ota_game.json', {
-        'history': history, 'throws': throws, 'hits': hits, 'misses': misses,
+        'history': history, 'record_history': record_history, 'throws': hits + misses, 'hits': hits, 'misses': misses,
+        'interrupted_throw': state == IN_FLIGHT,
         'last_completed': last_completed, 'previous_completed': previous_completed,
         'record_base': records.base, 'record_values': records.values,
     })
@@ -697,12 +738,16 @@ try:
         import json
         with open('ota_game.json') as source:
             restored = json.load(source)
-        history = restored['history']
+        history = restored['history'][-HISTORY_LIMIT:]
+        record_history = restored.get('record_history', restored['history'][:GAME_SHOTS])
         throws, hits, misses = restored['throws'], restored['hits'], restored['misses']
         last_completed, previous_completed = restored['last_completed'], restored['previous_completed']
         records.base = tuple(restored['record_base'])
         records.values = tuple(restored['record_values'])
-        state = COMPLETE if len(history) == GAME_SHOTS else WAIT_RELEASE
+        state = WAIT_RELEASE
+        if restored.get('interrupted_throw'):
+            interrupted_update = True
+            last_event = 'UPDATE INTERRUPTED THROW - THROW AGAIN'
         ota_boot['restore_pending'] = False
         atomic_json(STATE, ota_boot)
     with open('ota_config.json') as source:
@@ -766,16 +811,14 @@ except Exception as exc:
 
 while True:
     now = time.ticks_ms()
-    resolved_before = len(history)
+    resolved_before = hits + misses
 
     contact = read_hook()
     last_contact = contact
     if contact:
         last_contact_time = now
 
-    # Reset gesture
-    if update_reset_gesture(now, contact):
-        continue
+    # Restart is phone-only. Hook taps never clear a running session.
 
     # Hook debounce
     if contact:
@@ -804,7 +847,16 @@ while True:
             ) >= UNHOOK_DEBOUNCE_MS:
                 hooked = False
                 unhook_candidate_since = None
-                last_event = "UNHOOKED"
+                # Taking the ring off the hook in attract mode is the first grab.
+                # Do not require a release/regrab cycle after reset.
+                if is_attracting(now):
+                    state = HELD
+                    touch_candidate_since = None
+                    touch_last_high = None
+                    touch_high_count = 0
+                    last_event = "GRABBED"
+                else:
+                    last_event = "UNHOOKED"
                 last_activity = now
 
     # Capacitive sensing
@@ -828,7 +880,16 @@ while True:
             last_event = "GRABBED"
 
     elif state == HELD:
-        if cap is not None and cap <= RELEASE_THRESHOLD:
+        # A quick hit can reach the hook before release debounce completes.
+        # Only a confirmed grab arms this path; an idle hooked ring scores nothing.
+        if hooked:
+            throws += 1
+            throw_started = now
+            state = IN_FLIGHT
+            touch_candidate_since = None
+            last_activity = now
+            last_event = "THROWN #{}".format(throws)
+        elif cap is not None and cap <= RELEASE_THRESHOLD:
             if touch_candidate_since is None:
                 touch_candidate_since = now
 
@@ -838,12 +899,6 @@ while True:
                 state = IN_FLIGHT
                 touch_candidate_since = None
 
-                if len(history) == GAME_SHOTS:
-                    # Keep the final card undoable until the next actual throw.
-                    # Carry records forward without dropping this release.
-                    records.reset()
-                    throws = hits = misses = 0
-                    history = []
                 throws += 1
                 throw_started = now
                 last_activity = now
@@ -917,7 +972,7 @@ while True:
             state = HELD
             touch_candidate_since = None
             last_activity = now
-            last_event = "NEXT GAME - RELEASE TO THROW"
+            last_event = "CONTINUE - RELEASE TO THROW"
 
     elif state == WAIT_RELEASE:
         if (
@@ -938,36 +993,36 @@ while True:
         else:
             touch_candidate_since = None
 
-    if len(history) != resolved_before:
-        if history and len(history) > resolved_before:
-            score_event += 1
-            score_sound = 'complete' if len(history) == GAME_SHOTS else ('hit' if history[-1] else 'miss')
-        if len(history) == GAME_SHOTS:
+    if hits + misses != resolved_before:
+        last_resolution = {
+            "result": "hit" if history[-1] else "miss", "reason": last_event,
+            "throw": throws, "flight_ms": time.ticks_diff(now, throw_started),
+            "raw": cap, "contact": contact, "hooked": hooked,
+            "grab_highs": touch_high_count,
+        }
+        interrupted_update = False
+        resolved = hits + misses
+        if resolved <= GAME_SHOTS:
+            record_history = history[:]
+            records.observe(record_history, save=resolved == GAME_SHOTS)
+        if resolved == GAME_SHOTS:
             previous_completed = last_completed
             last_completed = {
-                "throws": throws, "hits": hits, "misses": misses,
-                "history": history[:],
+                "throws": GAME_SHOTS, "hits": hits, "misses": misses,
+                "history": record_history[:],
             }
-            completed_held = state == HELD
-            state = COMPLETE
-            last_event = "GAME COMPLETE: {}/{}".format(hits, GAME_SHOTS)
-        records.observe(history, save=len(history) == GAME_SHOTS)
+            last_event = "FIRST 21: {}/{} - KEEP GOING".format(hits, GAME_SHOTS)
+        if len(history) > HISTORY_LIMIT:
+            del history[0]
 
     # LED: on while the ring is electrically touching the hook
     # (raw contact, not debounced), so a bad ring/wire joint is visible
     led.value(1 if contact else 0)
 
-    # Attract mode after 5 minutes inactivity
-    attracting = (
-        state in (
-            READY,
-            WAIT_RELEASE,
-            WAIT_RESET
-        )
-        and time.ticks_diff(
-            now, last_activity
-        ) >= ATTRACT_IDLE_MS
-    )
+    # BOOTSEL attract survives hook activity; a real grab ends the latch.
+    if state in (HELD, IN_FLIGHT):
+        attract_latched = False
+    attracting = is_attracting(now)
 
     if attracting:
         update_attract(now)
@@ -1019,7 +1074,9 @@ while True:
     if web is not None:
         web.poll()
 
-    if state in (COMPLETE, WAIT_RELEASE):
+    poll_reset_button(time.ticks_ms())
+
+    if state != IN_FLIGHT:
         records.flush(time.ticks_ms())
 
     if updater is not None:
@@ -1033,10 +1090,8 @@ while True:
             except OSError:
                 updater.error = 'Could not persist bench-mode exit'
         idle = ota_idle()
-        # Keep a verified release ready while a brief candidate clears. Actual
-        # play still pauses it; activation keeps the stricter released-ring gate.
-        if not idle or updater.phase != 'ready' or ota_safe():
-            updater.poll(idle)
+        # The authenticated update policy is independent of game/sensor state.
+        updater.poll(idle)
         if ota_log_paused and updater.phase in ('idle', 'available', 'error', 'paused'):
             try:
                 log = open(LOG_FILE, 'a')
@@ -1046,7 +1101,7 @@ while True:
     # Confirmation depends on real sensor-loop progress, never on Wi-Fi availability.
     if 'ota_watchdog' in globals():
         ota_iterations += 1
-        if ota_iterations >= 30 and time.ticks_diff(time.ticks_ms(), ota_trial_start) >= 30000 and ota_safe():
+        if ota_iterations >= 30 and time.ticks_diff(time.ticks_ms(), ota_trial_start) >= 30000 and state != IN_FLIGHT:
             if ota_boot['phase'] == 'trial':
                 ota_boot = confirm()
                 if updater is not None:

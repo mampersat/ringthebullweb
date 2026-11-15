@@ -4,7 +4,7 @@
 
 The Pico runs the game, drives an LED score strip, and serves a phone scoreboard over local Wi-Fi. No cloud connection or app install is needed to play.
 
-[Demo & screenshots](#demo--screenshots) · [Gameplay](#21-shot-gameplay) · [Build it](#pico-w-wiring) · [Setup](#setup--firmware-deployment) · [API](#api) · [Roadmap](#roadmap)
+[Demo & screenshots](#demo--screenshots) · [Gameplay](#continuous-gameplay) · [Build it](#pico-w-wiring) · [Setup](#setup--firmware-deployment) · [API](#api) · [Roadmap](#roadmap)
 
 ## Demo & screenshots
 
@@ -37,32 +37,36 @@ The Pico runs the game, drives an LED score strip, and serves a phone scoreboard
 ## What works today
 
 - **Automatic scoring:** capacitive grab/release sensing plus electrical ring-to-hook contact. A re-catch or three-second timeout records a miss.
-- **21-shot games:** completion waits for the final result. The next physical grab/release starts a new game automatically; no web reset is needed.
+- **Continuous games:** keep scoring past throw 21. Start Over or BOOTSEL restarts the session; the first 21 throws still produce a record/share card.
 - **Phone scoreboard:** a compact 7×3 history grid, shots left, hits/misses, current action/state, high score, best streak, and accuracy.
-- **Undo and Start Over:** undo corrects the latest resolved throw and records; reset keeps records. A physical triple-tap gesture also resets the game.
+- **Undo and Start Over:** undo corrects the latest resolved throw and records; reset keeps records. BOOTSEL also clears the game and enters attract mode.
 - **Share:** completed scores become a green/red emoji grid plus the device URL. Native sharing falls back to copying or a manual copy prompt.
-- **Persistent records:** best completed 21-shot score and longest hit streak within one game. No streak carries across games.
+- **Persistent records:** best completed 21-shot score and longest hit streak within the first 21 throws. No streak carries across sessions.
 - **LED feedback:** score history, live touch intensity, flight indication, hook feedback, and an idle attract animation.
 - **Offline scoring:** Wi-Fi failure does not wait for a connection or stop the game loop. The page, QR generator, and assets are served locally.
 
 **Verification:** deployed on Pico W with MicroPython 1.29.0. Host and browser tests cover scoring, records, controls, mobile layout, sharing, and QR decoding. On-device synthetic checks cover completion, undo, reset, record reload, and scoring with Wi-Fi disabled; LAN checks cover the page and API. Earlier bench checks reported sensor `TIMEOUT` with the LEDs disconnected; physical throws and LED output still need documented validation on the wired rig.
 
-## 21-shot gameplay
+## Continuous gameplay
 
-1. **Grab the ring.** Body capacitance tells the Pico you're holding it.
-2. **Swing and release.** The throw counter advances; its block stays pending until the result arrives.
-3. **Land it or catch it.** A confirmed hook contact scores a hit. Re-catching the ring scores a miss; a three-second timeout is the fallback.
-4. **Finish throw 21, then keep playing.** Its result finalizes the game and records. The next grab/release starts a fresh game, and that release counts as shot 1.
+Grab, swing/release, then land on the hook or re-catch. A re-catch or three-second
+timeout records a miss. Scores keep accumulating past 21; the next throw is 22,
+then 23, with no automatic rollover and no musical restart. **Start Over** on the
+phone or BOOTSEL restarts the game; physical triple taps no longer reset anything.
 
-The grid is green for hits, red for misses, and gray for pending throws. An outlined pending block marks the ring in flight. Shots left counts unresolved throws; accuracy uses hits divided by throws started.
+The phone shows cumulative hits/misses/throws/accuracy and the latest 21 throw
+blocks, numbered with their actual throw numbers. The Pico retains at most 128
+recent results, so memory and network traffic stay bounded. Undo removes the last
+retained result, never during flight, with correct cumulative totals; after 128
+undos older totals remain until Start Over. The first 21 throws form a separate
+share card and the existing best-score/streak records; those are labeled First 21.
+Undoing throw 21 retracts that card/record correctly. Later throws do not change
+the comparable first-21 records. Start Over preserves saved records and the last
+share card. Authenticated OTA is permitted at any time, including during a session or while
+hooked. Resolved totals/history are checkpointed; an unresolved throw interrupted
+by the update is excluded and must be retried, with a notice on the scoreboard. Physical sensing/debounce and hit priority are unchanged.
 
-The final card stays visible until the next throw starts. **Share last game** keeps its emoji result available during the next game and after reset. Only the latest completed card is shared; that archive is RAM-only and clears on reboot.
-
-**Undo** is available between throws, including after completion. It removes the latest resolved throw and waits for ring release before resuming. Before the next game starts, undoing shot 21 reopens the completed card and corrects its records/archive; once the next game has started, undo applies to that game. It is unavailable during flight or with an empty history. **Start Over** asks for confirmation, clears the current game, and preserves records.
-
-For a phone-free reset, touch the ring to the hook **three times within two seconds**, with at least 150 ms of contact and 150 ms of separation per tap. This is disabled during flight. The strip flashes white three times, then the game waits for release. Web controls skip that blocking flash.
-
-### LED language
+## LED language
 
 | Display | Meaning |
 |---|---|
@@ -74,7 +78,7 @@ For a phone-free reset, touch the ring to the hook **three times within two seco
 
 ### Records that survive the next round
 
-`records.json` stores the best **completed** score and longest consecutive hit streak within one game. Streaks update on screen immediately; flash checkpoints happen on completion, reset, or undo, only when record values change. An unfinished game's streak is retained when you reset. Undo can retract a current-game record without losing earlier games' records.
+`records.json` stores the best **completed** score and longest consecutive hit streak within the first 21 throws of a session. Streaks update on screen immediately; flash checkpoints happen on completion, reset, or undo, only when record values change. An unfinished game's streak is retained when you reset. Undo can retract a current-game record without losing earlier games' records.
 
 Saves run outside active throw sensing, using a flushed temporary file and atomic rename on Pico LittleFS. Failed saves show an error and retry after 30 seconds in a safe state. Uncheckpointed streak gains can be lost on power-off. Reboot preserves records but starts a fresh game with no undo or completed-card history.
 
@@ -160,38 +164,31 @@ The self-contained page is about **29 KB**. It polls `/status` **500 ms after ea
 
 Networking uses `select.poll(0)`, nonblocking sockets, two client slots, bounded 512-byte reads/writes, and a five-second client timeout. Connection loss closes clients; the listener restarts after reconnection. Network initialization failures leave scoring running offline. There is no Wi-Fi setup portal or cloud relay.
 
-### Browser fanfare
+### Local reset and quiet operation
 
-Shipped over Wi-Fi as **2026.11.09.6**, with restart/trial confirmation and preserved
-records/results. Includes the fixed diagnostics layout and staging-noise fix. The
-initial compatibility transfer used the signed bridge described below; no USB was
-needed. Reload the Pico page after updating to load the new browser audio code.
+Press the Pico W **BOOTSEL** button to clear the current game and return the LEDs
+to attract mode, preserving records and the last completed share card. It is
+nonblocking, debounced for 60 ms, and triggers once per press (release to re-arm).
+It works offline, including during flight. A missing/failed optional button API
+does not stop scoring. Start Over on the phone remains available; triple taps do
+not reset. In attract mode, taking the ring off the hook arms the first throw
+immediately; a normal confirmed grab also starts play. Continuous scoring past 21
+is preserved.
 
-Open **Soundboard** and tap **Enable Sound**. Each successful hit advances the
-approved 15-hit synthesized brass/timpani sequence; misses stay silent and do not
-advance it. Hits 1–4 play C / G / high C / E-to-E-flat; 5–8 reverse the last change;
-9–12 end E-to-F. Hits 4, 8 and 12 have eight early low C/G drum beats. Hit 13 is
-F major with drums, 14 G major, and 15 the big C-major/timpani finale. Hits above
-15 stay silent until the next game; a miss on shot 21 never triggers a celebration.
-
-**Test Next Hit**, **Restart Test**, and **Test Finale** audition it without changing
-scores. The standalone design preview is `tools/soundboard_preview.html`. All audio
-is generated locally in the browser with no recordings, voice services or external
-assets. Sound is off on load; keep the browser open. Each enabled browser plays
-independently, and phone sleep can stop audio. First load, reconnect, undo/reset,
-and stale responses do not replay old results. Slow polling plays only the newest
-result. The Pico publishes a small per-boot event counter/type; it does no audio
-processing and needs no speaker for this version. Physical game behavior is unchanged.
+The experimental soundboard has been removed entirely: no audio controls,
+AudioContext, synthesis, or audio score events run in this version. User reported
+false misses correlated with drum playback. Cause is not proven; removing sound
+is a reliability rollback, not a claim that physical scoring has been revalidated.
 
 ### Live sensor diagnostics
 
 Use **Enter Debug / Exit Debug** below the scoreboard. Debug shows raw RC charge
 time, an observed idle baseline, delta, the fixed grab threshold, confirmed grabbed
 state, and raw electrical hook contact. The canvas plots raw, baseline and threshold
-for the last 60 seconds. All readings are in microseconds, not farads.
+for the last 10 seconds. All readings are in microseconds, not farads.
 
 The browser requests `/debug` at up to 5 Hz, with one request in flight, and stops
-when debug closes or the page is hidden. Its graph holds at most 300 samples;
+when debug closes or the page is hidden. Its graph holds at most 50 samples;
 the Pico stores no graph history and performs no extra sensor reads or flash writes.
 The baseline is a diagnostic-only smoothed estimate from existing released samples
 at/below the release threshold while READY, WAIT RELEASE or WAIT RESET. It starts
@@ -275,14 +272,15 @@ then activated together by a LittleFS atomic
 pointer replacement. Restarted/interrupted transfers begin at byte zero; this
 version does not use HTTP Range/resume offsets. Bad or partial slots never boot.
 
-Checks and installation require an empty or completed game and a released ring.
-Staging follows confirmed game state, tolerating isolated unconfirmed capacitance
-spikes. A confirmed grab, hook contact, timeout/unavailable sample, or unfinished
-game pauses it. A fully verified release waits for a released ring and cleared
-grab candidate before activation; it does not restart the download for a brief
-candidate. Check/Install can be retried when safe. Activation briefly restarts
+Authenticated checks, staging and activation are allowed in every game/sensor state,
+including a hooked ring, an ongoing session and flight. This is the user's explicit
+policy override. The updater still requires the private key, a verified release,
+and a stable previous boot; busy/unauthorized requests remain rejected. Activation
+checkpoints all resolved scores and the first-21 record context. If a throw is
+unresolved at reboot, its pending count is dropped and the UI asks for a retry;
+no hit or miss is invented. Activation briefly restarts
 the Pico, so sensing is unavailable during that restart. Flash operations can add
-latency even though sockets never block. They run only between games.
+latency even though sockets never block. They may now run during play under the explicit always-allow policy.
 
 `ota/launcher.py` is installed once as root `/main.py`. Root `ota_recovery.py` and
 `ota_client.py`, private configuration, `records.json`, logs, and OTA metadata stay
@@ -294,8 +292,7 @@ This is an update checkpoint, not continuous persistence of every throw.
 Before executing a candidate, recovery persists an unconfirmed trial marker. A
 restart/power loss before confirmation selects the previous slot. Exceptions
 reset immediately; an 8-second hardware watchdog recovers a stalled loop. After
-30 seconds and at least 30 completed loop passes, confirmation waits for a safe
-released state; it does not require Wi-Fi. The watchdog remains enabled after
+30 seconds and at least 30 completed loop passes, confirmation waits for a pass outside flight, even during a long session; it does not require Wi-Fi. The watchdog remains enabled after
 confirmation. It affects serial maintenance: stopping the loop can reset the board.
 Recovery-module changes require USB maintenance, not an application release.
 `python3 tools/ota_maintenance.py enter` sets a USB-only maintenance marker and
@@ -304,12 +301,12 @@ resets into REPL with the watchdog disabled. Use existing ampy there for repairs
 This deliberately suspends scoring: use only during supervised maintenance.
 
 An open append log can make LittleFS free-space reporting count shared blocks
-more than once. The updater flushes/closes logging between games while checking
+more than once. The updater flushes/closes logging while checking
 or staging, then resumes logging on completion/error/pause. Existing log data is
 never deleted automatically. If space is insufficient, archive/verify old captures
 before explicitly deciding what to remove. Never bypass the capacity check.
 
-For a controlled end-to-end check between games/on a bench, use
+For an authenticated end-to-end check (which can restart during play), use
 `python3 tools/ota_verify.py --version VERSION`. It checks authentication, installs
 the served release, waits for trial confirmation, and compares records/results.
 
@@ -341,7 +338,8 @@ Plain HTTP on the Pico's local address. Responses are uncached. Mutations take a
 |---|---|
 | `score_boot`, `score_event`, `score_sound` | Per-boot resolved-score notification for browser audio; counter/type only, no audio data |
 | `throws`, `hits`, `misses` | Started throws and resolved results; during flight, results can total one less than throws |
-| `history` | Ordered booleans: `true` hit, `false` miss; at most 21 |
+| `history` | Most recent up to 128 resolved throws; booleans (`true` hit) |
+| `history_start`, `continuous` | Offset before retained history; continuous-session flag |
 | `state` | `READY`, `HELD`, `IN FLIGHT`, `LANDED`, `WAIT RESET`, `WAIT RELEASE`, or `COMPLETE` |
 | `hook` | Raw electrical contact, before debounce |
 | `complete`, `can_undo` | Whether the current card has 21 resolved results, and current undo availability |
@@ -420,3 +418,22 @@ previous slot safely. The launcher, updater, credentials, logs and records stay
 outside this application-only migration. Its signed transport files are loaders;
 their expected expanded hashes are embedded in that loader, rather than matching
 the small transport sizes. Normal releases continue to use ordinary file hashes.
+
+Current release **2026.11.10.4** (2026-11-10) was deployed and trial-confirmed over
+Wi-Fi. Live browser checks verified continuous mode, sound ON with first-interaction
+unlock, eight percussion-only miss hits, longer hit sustains, next-beat drum timing,
+and mute behavior. Best records and last completed card were preserved. This release
+supersedes the earlier game/hook deployment restrictions; authenticated updates are
+always allowed. Normal playback and test controls do not change the game counters.
+
+Quiet release **2026.11.12.1-quiet** was deployed and trial-confirmed on 2026-11-12.
+It removes the sound experiment and adds nonblocking, debounced BOOTSEL reset to
+attract/current-game clear. OTA verification preserved resolved scores, saved
+records and the last share card. Physical button press and real-throw regression
+checks remain necessary; removing audio does not establish the fault's cause.
+
+BOOTSEL attract stays latched until a confirmed grab or debounced removal from
+the hook starts play. Debug has separate raw contact and large debounced HOOKED status,
+a 10-second scrolling window, and the last resolved throw reason/time/raw reading.
+The miss reason distinguishes an early capacitive regrab from the three-second
+timeout. Scoring thresholds have not been changed based on an unverified cause.

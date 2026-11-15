@@ -1,12 +1,12 @@
 <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ring the Bull — 2001 sketch</title>
 <style>body{max-width:620px;margin:30px auto;padding:18px;background:#1a120e;color:#f3e7c6;font:18px Georgia,serif}h1{color:#b7934b}button{background:#b7934b;color:#17130d;border:1px solid #e2c886;font:bold 20px Georgia,serif;padding:18px;min-height:56px}button:disabled{opacity:.6}#hit{width:100%;margin:18px 0}#notes{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}#notes span{text-align:center;padding:14px 4px;border:1px solid #715b35;font:bold clamp(14px,4vw,24px) monospace}.played{background:#35503a}small{display:block;font:12px monospace;margin-top:8px}#status{min-height:3em}#restart{font-size:16px}footer{font-size:14px;color:#c7b28a;margin-top:24px}</style>
-<h1>2001 — melody sketch</h1><p>Phrase 1: C → G → high C → E / E♭.<br>Phrase 2: C → G → high C → E♭ / E.<br>Phrase 3: C → G → high C → E / F. Chords and eight low C / G drum beats on hits 4, 8 and 12.<br>Finale: F major + drums → G major → triumphant C major.</p>
+<h1>2001 — melody sketch</h1><p>Every throw gets eight big timpani beats; hits add longer notes first.<br>Phrase 1: C → G → high C → E / E♭.<br>Phrase 2: C → G → high C → E♭ / E.<br>Phrase 3: C → G → high C → E / F. Chords and eight low C / G drum beats on hits 4, 8 and 12.<br>Finale: F major + drums → G major → triumphant C major.</p>
 <div id="notes"><span>C<small>HIT 1</small></span><span>G<small>HIT 2</small></span><span>C↑<small>HIT 3</small></span><span>E → E♭<small>HIT 4</small></span><span>C<small>HIT 5</small></span><span>G<small>HIT 6</small></span><span>C↑<small>HIT 7</small></span><span>E♭ → E<small>HIT 8</small></span><span>C<small>HIT 9</small></span><span>G<small>HIT 10</small></span><span>C↑<small>HIT 11</small></span><span>E → F<small>HIT 12</small></span><span>F<small>HIT 13</small></span><span>G<small>HIT 14</small></span><span>C!<small>HIT 15</small></span></div>
-<button id="hit">Hit 1 — C</button><p id="status" role="status">Tap to start the brass/synth sketch.</p><button id="restart">Restart sequence</button>
+<button id="hit">Hit 1 — C</button><p id="status" role="status">Tap to start the brass/synth sketch.</p><button id="restart">Restart sequence</button><button id="miss">Test Miss — drums only</button>
 <footer>Synthesized pitch/timbre prototype, not a Phish recording. Local preview only; no connection to the Pico.</footer>
 <script>
-const notes=[{label:'C',hz:261.625565,duration:1.5},{label:'G',hz:391.995436,duration:1.5},{label:'high C',hz:523.251131,duration:2.3},{label:'E → E♭',hz:659.255114,target:622.253967,chord:true,duration:2.3},{label:'C',hz:261.625565,duration:1.5},{label:'G',hz:391.995436,duration:1.5},{label:'high C',hz:523.251131,duration:2.3},{label:'E♭ → E',hz:622.253967,target:659.255114,chord:true,duration:2.3},{label:'C',hz:261.625565,duration:1.5},{label:'G',hz:391.995436,duration:1.5},{label:'high C',hz:523.251131,duration:2.3},{label:'E → F',hz:659.255114,target:698.456463,chord:true,fMajor:true,duration:2.3},{label:'F major + drums',chord:true,voicing:[174.614116,261.625565,440,698.456463],duration:2.3},{label:'G major',chord:true,voicing:[195.997718,293.664768,493.883301,783.990872],drums:false,duration:2.3},{label:'C major — triumph!',chord:true,voicing:[130.812783,261.625565,391.995436,659.255114,1046.502261],finale:true,duration:4.6}];
-let step=0,context=null,voices=[],lastNote=null,busy=false;
+const notes=[{label:'C',hz:261.625565,duration:2.1},{label:'G',hz:391.995436,duration:2.1},{label:'high C',hz:523.251131,duration:3.0},{label:'E → E♭',hz:659.255114,target:622.253967,chord:true,duration:3.0},{label:'C',hz:261.625565,duration:2.1},{label:'G',hz:391.995436,duration:2.1},{label:'high C',hz:523.251131,duration:3.0},{label:'E♭ → E',hz:622.253967,target:659.255114,chord:true,duration:3.0},{label:'C',hz:261.625565,duration:2.1},{label:'G',hz:391.995436,duration:2.1},{label:'high C',hz:523.251131,duration:3.0},{label:'E → F',hz:659.255114,target:698.456463,chord:true,fMajor:true,duration:3.0},{label:'F major + drums',drumDelay:2.4,chord:true,voicing:[174.614116,261.625565,440,698.456463],duration:3.0},{label:'G major',chord:true,voicing:[195.997718,293.664768,493.883301,783.990872],drums:false,duration:3.0},{label:'C major — triumph!',chord:true,voicing:[130.812783,261.625565,391.995436,659.255114,1046.502261],finale:true,duration:5.5}];
+let step=0,context=null,voices=[],lastNote=null,busy=false,drumNoise=null;
 function hush(){if(!context)return;for(const {osc,gain} of voices){try{gain.gain.cancelScheduledValues(context.currentTime);gain.gain.setTargetAtTime(.0001,context.currentTime,.015);osc.stop(context.currentTime+.08);}catch(e){}}voices=[];}
 function brass(note){
  hush();const start=context.currentTime;lastNote=note;
@@ -30,22 +30,39 @@ function brass(note){
   osc.start(start);osc.stop(start+note.duration+.05);voices.push({osc,gain,kind:'brass',at:start});
  }
  }
- if(note.chord&&note.drums!==false)drumFill(start+([notes[3],notes[7],notes[11]].includes(note)||note.finale ? .15 : note.duration+.1),note.finale);
+ // A note starts on beat one. Enter on beat two; two-note changes finish at
+ // 0.9 s, so their next beat is 1.0 s. Sustains can ring over the percussion.
+ const drumStart=start+(note.target?1:.5);
+ if(note.chord&&note.drums!==false)drumFill(drumStart,note.finale);
+ else throwDrums(drumStart);
 }
-// Eight low tuned timpani beats at the established tempo.
-function lowDrum(pitch,at,strength=.23,decay=.44){
- const osc=context.createOscillator(),gain=context.createGain(),filter=context.createBiquadFilter();
- osc.type='triangle';osc.frequency.value=pitch;
- osc.frequency.setValueAtTime(pitch*1.025,at);
- osc.frequency.exponentialRampToValueAtTime(pitch,at+.035);
- filter.type='lowpass';filter.frequency.value=600;filter.Q.value=.5;
- gain.gain.setValueAtTime(.0001,at);
- gain.gain.exponentialRampToValueAtTime(strength,at+.006);
- gain.gain.exponentialRampToValueAtTime(.0001,at+decay);
+// A struck membrane: a fundamental plus decaying inharmonic modes and a soft mallet transient.
+function lowDrum(pitch,at,strength=.23,decay=1.25){
+ for(const [index,ratio,weight,tail] of [[0,1,.62,1],[1,1.5,.38,.8],[2,2,.3,.65],[3,2.48,.15,.48],[4,3,.08,.3]]){
+  const osc=context.createOscillator(),gain=context.createGain();
+  osc.type='sine';osc.frequency.value=pitch*ratio;
+  osc.frequency.setValueAtTime(pitch*ratio*1.025,at);
+  osc.frequency.exponentialRampToValueAtTime(pitch*ratio,at+.045);
+  gain.gain.setValueAtTime(.0001,at);
+  gain.gain.exponentialRampToValueAtTime(strength*weight,at+.004);
+  gain.gain.exponentialRampToValueAtTime(.0001,at+decay*tail);
+  osc.connect(gain);gain.connect(context.destination);
+  osc.onended=()=>{osc.disconnect();gain.disconnect();};
+  osc.start(at);osc.stop(at+decay*tail+.02);
+  voices.push({osc,gain,kind:index===0?'timpani':'drumMode',pitch,at});
+ }
+ if(!drumNoise){
+  drumNoise=context.createBuffer(1,Math.ceil(context.sampleRate*.025),context.sampleRate);
+  const data=drumNoise.getChannelData(0);for(let i=0;i<data.length;i++)data[i]=Math.random()*2-1;
+ }
+ const osc=context.createBufferSource(),gain=context.createGain(),filter=context.createBiquadFilter();
+ osc.buffer=drumNoise;filter.type='lowpass';filter.frequency.value=2400;
+ gain.gain.setValueAtTime(strength*.28,at);gain.gain.exponentialRampToValueAtTime(.0001,at+.023);
  osc.connect(filter);filter.connect(gain);gain.connect(context.destination);
  osc.onended=()=>{osc.disconnect();filter.disconnect();gain.disconnect();};
- osc.start(at);osc.stop(at+decay+.02);voices.push({osc,gain,kind:'timpani',pitch,at});
+ osc.start(at);osc.stop(at+.025);voices.push({osc,gain,kind:'drumAttack',pitch,at});
 }
+function throwDrums(start){for(let beat=0;beat<8;beat++)lowDrum(beat%2?48.999429:65.406391,start+beat*.5);}
 function drumFill(start,finale=false){
  if(!finale){
   for(let beat=0;beat<8;beat++)lowDrum(beat%2?48.999429:65.406391,start+beat*.5);
@@ -69,5 +86,9 @@ document.getElementById('hit').onclick=async()=>{
  }catch(e){document.getElementById('status').textContent=e.message;}finally{busy=false;}
 };
 document.getElementById('restart').onclick=()=>{hush();step=0;document.getElementById('hit').disabled=false;document.getElementById('hit').textContent='Hit 1 — C';document.getElementById('status').textContent='Back to the first C.';document.querySelectorAll('#notes span').forEach(n=>n.classList.remove('played'));};
+document.getElementById('miss').onclick=async()=>{
+ try{if(!context)context=new (window.AudioContext||window.webkitAudioContext)();await context.resume();hush();throwDrums(context.currentTime+.02);document.getElementById('status').textContent='Miss: drums only — melody position unchanged.';}
+ catch(e){document.getElementById('status').textContent=e.message;}
+};
 document.addEventListener('visibilitychange',()=>{if(document.hidden)hush();});
 </script></html>

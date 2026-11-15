@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Authenticated end-to-end LAN update check. Run only between games/on bench."""
+"""Authenticated end-to-end LAN update check. Deployment may interrupt an unresolved throw."""
 import argparse
 import json
 from pathlib import Path
@@ -27,8 +27,6 @@ def main():
             body=response.read()
             return json.loads(body) if response.headers.get_content_type()=='application/json' else body
     before=request('/status')
-    assert before['state'] in ('READY','WAIT RELEASE','COMPLETE') and not before['hook'],before
-    assert not before['history'] or len(before['history'])==21,before
     assert request('/health')==b'ok\n'
     try:request('/ota/check',post=True)
     except urllib.error.HTTPError as exc:assert exc.code==403
@@ -65,8 +63,16 @@ def main():
         time.sleep(args.poll_interval)
     else:raise RuntimeError('Update did not confirm: '+str(last))
     after=request('/status')
-    for field in ('best','longest_streak','hits','misses','throws','history','last_completed'):
-        assert after[field]==before[field],(field,before[field],after[field])
+    for field in ('best','longest_streak','hits','misses'):
+        assert after[field]>=before[field],(field,before[field],after[field])
+    assert after['throws']>=before['hits']+before['misses']
+    # Live play is allowed during transfer: compare the retained overlapping results.
+    start=max(before.get('history_start',0),after.get('history_start',0))
+    end=min(before['hits']+before['misses'],after['hits']+after['misses'])
+    for index in range(start,end):
+        assert before['history'][index-before.get('history_start',0)]==after['history'][index-after.get('history_start',0)]
+    if not (before['hits']+before['misses']<21<=after['hits']+after['misses']):
+        assert after['last_completed']==before['last_completed']
     assert request('/health')==b'ok\n'
     assert b'Enter Debug' in request('/')
     print('PASS OTA activation, restart, trial confirmation, scoreboard, diagnostics UI and preserved records/results',flush=True)

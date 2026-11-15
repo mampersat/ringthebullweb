@@ -22,7 +22,7 @@ Top to bottom: hardware setup → constants (`CONFIGURATION` section) → state 
 - All game state is module-level globals; functions mutate them via `global`. Keep that style.
 - All timing uses `time.ticks_ms()` / `time.ticks_diff()` (wrap-safe). Never compare ticks directly.
 
-Main loop order each iteration: `read_hook()` → reset gesture (`continue` if reset fired) → hook/unhook debounce → `read_touch()` (only when not in contact and not `hooked`) → state machine → onboard LED → attract-vs-game pixels → dashboard → `sleep_ms(SAMPLE_INTERVAL_MS)`.
+Main loop order each iteration: `read_hook()` → hook/unhook debounce → `read_touch()` (only when not in contact and not `hooked`) → state machine → onboard LED → attract-vs-game pixels → dashboard → `sleep_ms(SAMPLE_INTERVAL_MS)`.
 
 Note `read_touch()` itself blocks ~10 ms (discharge delay), so the real loop period is ~30+ ms, not 20.
 
@@ -48,7 +48,13 @@ GPIO number ≠ physical pin number. Double-check orientation when wiring.
 ## State machine
 
 States: `READY`, `HELD`, `IN_FLIGHT`, `LANDED`, `WAIT_RESET`, `WAIT_RELEASE`, `COMPLETE`.
-The 21st resolved throw archives the completed card and enters COMPLETE. A physical grab (or the already-confirmed re-catch) moves to HELD; the next confirmed release folds records into the prior-games baseline, clears counters/history, and counts shot 1 immediately. No browser/reset is required. The completed card stays undoable until that release; `last_completed` retains the share result across rollover/reset in RAM. Undo of shot 21 restores the previous archive and recomputes records.
+Sessions are continuous: resolved throw 21 archives only the first-21 record/share
+card. No COMPLETE transition, counter reset, or rollover occurs. Physical taps do
+not restart. Only phone POST /reset restarts counters; undo is separately allowed.
+Totals are cumulative; history retains the last 128 results plus a first-21 record
+history. /status history_start gives the offset. The UI renders the last 21 slots
+with actual numbers. Undo subtracts from cumulative totals, preserves the first-21
+record after later throws, and restores the prior archive when undoing throw 21.
 
 - `READY` → `HELD`: cap ≥ `GRAB_THRESHOLD` for `GRAB_DEBOUNCE_MS`.
 - `HELD` → `IN_FLIGHT`: cap ≤ `RELEASE_THRESHOLD` for `RELEASE_DEBOUNCE_MS`; `throws += 1`.
@@ -87,9 +93,12 @@ The 21st resolved throw archives the completed card and enters COMPLETE. A physi
 
 **Attract mode**: uses the first `ATTRACT_PIXELS` (22). One pixel sweeps 0→21 with ±1 and ±2 dim neighbours (`ATTRACT_MAIN` 0.07, `ATTRACT_NEIGHBOR` 0.018, `ATTRACT_OUTER` 0.006), colour cycling red → white → blue. Active only in `READY` / `WAIT_RELEASE` / `WAIT_RESET` and after `ATTRACT_IDLE_MS` without activity. `last_activity` is pre-set to `now - ATTRACT_IDLE_MS` at boot and in `reset_game()` so attract starts immediately. The ±2 pixels at 0.6% quantize to ~1/255 and may be invisible.
 
-## Reset gesture
+## Restart
 
-Three contacts of ≥150 ms, each separated by ≥150 ms, within 2 s of the first. Allowed in any state except `IN_FLIGHT` (where the tracker is cleared). `reset_game()` clears counts/history/debounce trackers, sets `WAIT_RELEASE`, flashes white 3×, and re-enters attract. Note it blocks ~720 ms.
+Restart is phone-only via POST /reset (UI confirmation). The legacy reset-gesture
+helper/constants are not called by the game loop. Triple hook contacts never clear
+scores. Low-level reset_game still clears sensing trackers and waits for release;
+web resets use flash=False. Do not re-enable physical reset without user request.
 
 ## Running and debugging
 
@@ -172,8 +181,8 @@ checks. Use tools/ota_maintenance.py for USB repair; never blindly upload root m
 
 Approved fanfare is now integrated in web_server.PAGE: the preview's exact 15-hit
 note data and brass/timpani engine, matched by browser tests. Successful-hit count
-selects the phrase; misses are silent, including a miss resolving shot 21. Hits
-above 15 remain silent until the next game. Sound is browser-only, off on load,
+selects the phrase; every resolved hit/miss has eight timpani beats (the finale keeps
+its special roll). Misses and hits above 15 have drums only. Sound is browser-only, ON by default,
 with test controls; no voice services, recorded assets or Pico audio hardware.
 score_boot/score_event/score_sound notify only resolved throws; undo/reset/rollover
 never emit. Per-boot dedupe prevents stale/load/reconnect/hidden/action replay.
@@ -198,3 +207,48 @@ bench_mode is false (sensors connected); physical scoring was not artificially
 triggered for deployment verification. User must reload scoreboard and Enable Sound.
 Host tests: 50 plus scoreboard/approved-preview browser suites. Private keys,
 releases and device backups remain ignored.
+
+Continuous-mode change supersedes earlier 21-shot rollover descriptions. The later explicit policy override allows authenticated deployment at any time,
+including within a continuous session; do not reintroduce the earlier gate.
+Trial confirmation is a one-time metadata write outside flight, independent of
+that empty-session update gate, so continuous play cannot prevent confirmation.
+Current in-progress session remains RAM-only on ordinary cold reboot, as before.
+
+
+Latest user override (2026-11-10): authenticated application deployment is ALWAYS
+allowed, regardless of hook, grab, in-flight or continuous-session state. ota_idle
+and ota_safe intentionally return True; do not reintroduce sensor/game gates.
+Authentication, signature/hash checks, staging/trial/rollback stay mandatory.
+Checkpoint counts only resolved throws; interrupted in-flight throw is flagged
+and retried after boot rather than creating a phantom throw/miss. Sound defaults
+ON; browsers may require a first interaction to resume the AudioContext. Automatic
+unlock must never undo an explicit mute. Continuous sessions only restart from the
+phone, retain bounded recent history and first-21 records, and do not roll at 21.
+
+Verified deployed version 2026.11.10.4 (2026-11-10): continuous mode, 128-result
+bounded history, first-21 records/share card, phone-only restart, revised resonant
+timpani and eight regular drum hits on every resolved throw. Hits add longer notes;
+misses/above-15 hits are percussion only. Drum entrance is next beat (.5 s after a
+single note, 1 s after a two-note change). Finale retains its roll. Sound ON by
+default with browser gesture unlock; mute must remain respected. Always-allowed
+OTA policy is now installed, not merely queued. One legacy round was discarded
+with user authorization before installation; persistent records/share card kept.
+52 host tests and both browser suites passed, plus live Pico browser checks.
+
+
+2026-11-12 user decision: REMOVE sound entirely; reliability takes priority.
+Quiet UI has no AudioContext, sound controls or score-audio events. Keep continuous
+scoring, diagnostics, records and authenticated always-allowed OTA. BOOTSEL now
+clears current game without blocking flashes and enters attract; poll only between
+complete sensor samples. 60 ms press/release debounce, one reset per hold. Missing
+or failing rp2.bootsel_button disables the optional button, not scoring. Records
+and last completed card are retained. Physical triple-tap reset remains disabled.
+Physical button and false-miss playability must be checked by the user; desktop
+and HTTP tests alone do not establish those. See HANDOFF.md for regression history.
+
+2026-11-15 current behavior supersedes historical phone-only/audio descriptions:
+BOOTSEL and phone reset both work; sound remains removed. BOOTSEL attract exits
+on confirmed grab or debounced hook removal, arming HELD without an extra throw.
+A debounced hook while HELD arms a throw and resolves via IN_FLIGHT next loop,
+covering hits faster than the 450 ms release debounce. Idle hooked rings do not
+score. User confirmed physical play on 2026.11.14.2-unhook-start is working well.

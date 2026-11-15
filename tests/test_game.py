@@ -78,46 +78,43 @@ class GameTests(unittest.TestCase):
         self.assertEqual(ns['throws'],0)
         self.assertEqual(ns['ota_boot']['phase'],'stable')
 
-    def test_ota_staging_tolerates_noise_but_activation_waits_for_release(self):
-        ns=self.ns
-        ns.update(last_cap=842,last_contact=False,hooked=False,completed_held=False)
-        self.assertTrue(ns['ota_idle']())
-        self.assertFalse(ns['ota_safe']())
-        calls=[]
-        updater=types.SimpleNamespace(phase='ready',poll=lambda safe:calls.append(safe))
-        ns.update(updater=updater,ota_config={'bench_mode':False})
-        self.samples(842,False,1)
-        self.assertEqual(calls,[],'unconfirmed grab must delay activation')
-        self.samples(50,False,20)
-        self.assertIn(True,calls,'stable released ring allows activation')
-        calls.clear();ns['state']=ns['HELD']
-        self.samples(1500,False,1)
-        self.assertEqual(calls,[False],'confirmed play must pause even a verified release')
-        self.assertFalse(ns['ota_idle']())
-        ns.update(state=ns['READY'],last_cap=None)
-        self.assertFalse(ns['ota_idle']())
+    def test_trial_confirms_between_throws_without_restarting_continuous_session(self):
+        ns=self.ns;confirmed=[]
+        ns.update(web=None,ota_watchdog=types.SimpleNamespace(feed=lambda:None),
+                  ota_boot={'phase':'trial'},ota_iterations=0,
+                  history=[False]*30,throws=30,misses=30,
+                  confirm=lambda:confirmed.append(1) or {'phase':'stable'})
+        for _ in range(1550):
+            ns.update(state=ns['IN_FLIGHT'],throw_started=self.now)
+            self.samples(50,False,1)
+        self.assertEqual(confirmed,[],'never write confirmation during flight')
+        ns['state']=ns['HELD'];self.samples(1500,False,1)
+        self.assertEqual(confirmed,[1])
+        self.assertEqual((ns['throws'],ns['misses']),(30,30))
 
-    def test_sound_events_only_follow_new_resolved_scores(self):
+    def test_update_policy_ignores_all_game_and_sensor_states(self):
         ns=self.ns
-        self.samples(1500,False,12)
-        self.samples(50,False,25)
-        self.assertEqual(ns['score_event'],0)
-        self.samples(50,True,18)
-        self.assertEqual((ns['score_event'],ns['score_sound']),(1,'hit'))
-        self.assertEqual(ns['web_status']()['score_event'],1)
-        self.assertTrue(ns['web_action']('undo'))
-        self.assertEqual(ns['score_event'],1)
-        ns['web_action']('reset')
-        self.assertEqual(ns['score_event'],1)
-        ns.update(history=[True]*20,throws=21,hits=20,misses=0,state=ns['IN_FLIGHT'],throw_started=self.now)
-        self.samples(50,False,155)
-        self.assertEqual((ns['score_event'],ns['score_sound']),(2,'complete'))
-        self.samples(1500,False,12)
-        self.samples(50,False,25)
-        self.assertEqual(ns['history'],[])
-        self.assertEqual(ns['score_event'],2,'rollover must not emit a score')
-        self.samples(50,False,155)
-        self.assertEqual((ns['score_event'],ns['score_sound']),(3,'miss'))
+        for state in ns['STATE_NAMES']:
+            for cap,contact in ((None,True),(842,False),(50,False)):
+                ns.update(state=state,last_cap=cap,last_contact=contact,hooked=contact,
+                          history=[True]*21,throws=22,hits=21,misses=0)
+                self.assertTrue(ns['ota_idle']())
+                self.assertTrue(ns['ota_safe']())
+        calls=[]
+        ns.update(updater=types.SimpleNamespace(phase='ready',poll=lambda safe:calls.append(safe)),
+                  ota_config={'bench_mode':False},state=ns['HELD'])
+        self.samples(1500,False,1)
+        self.assertEqual(calls,[True])
+
+    def test_checkpoint_preserves_resolved_scores_and_excludes_pending_throw(self):
+        ns=self.ns;captured={}
+        ns.update(history=[True,False],record_history=[True,False],throws=3,hits=1,misses=1,state=ns['IN_FLIGHT'])
+        with patch('ota_recovery.atomic_json',lambda path,data:captured.update(data)):
+            ns['ota_checkpoint']()
+        self.assertEqual(captured['history'],[True,False])
+        self.assertEqual(captured['throws'],2)
+        self.assertTrue(captured['interrupted_throw'])
+        self.assertEqual(ns['throws'],3,'checkpoint must not mutate running scoring')
 
     def test_update_flushes_log_and_resumes_it_without_changing_game(self):
         ns=self.ns
@@ -139,39 +136,19 @@ class GameTests(unittest.TestCase):
         self.assertEqual(commands,[('check',True)])
         self.samples(50,False,1)
         self.assertFalse(ns['ota_log_paused'])
-        self.assertIsNotNone(ns['log']);ns['log'].close()
+        self.assertIsNotNone(ns['log']);ns['log'].close();ns['log']=None
         ns['state']=ns['HELD']
-        self.assertFalse(ns['ota_command']('install'))
+        self.assertTrue(ns['ota_command']('install'))
         self.assertEqual(ns['throws'],0)
 
-    def test_explicit_bench_allowance_exits_on_first_valid_sample(self):
+    def test_bench_exit_does_not_limit_deployment(self):
         ns=self.ns
         ns.update(ota_bench=True,last_cap=None,last_contact=False,hooked=False)
         self.assertTrue(ns['ota_safe']())
-        ns.update(history=[True],throws=1)
-        self.assertFalse(ns['ota_safe']())
-        ns.update(history=[],throws=0)
         self.samples(50,False,1)
         self.assertFalse(ns['ota_bench'])
         self.samples(None,False,1)
-        self.assertFalse(ns['ota_safe']())
-
-    def test_update_gate_stops_on_physical_activity_and_partial_game(self):
-        ns=self.ns
-        ns.update(last_cap=50,last_contact=False,hooked=False,completed_held=False)
         self.assertTrue(ns['ota_safe']())
-        ns['last_cap']=1500
-        self.assertFalse(ns['ota_safe']())
-        ns['last_cap']=None
-        self.assertFalse(ns['ota_safe']())
-        ns.update(last_cap=50,history=[True],throws=1)
-        self.assertFalse(ns['ota_safe']())
-        ns.update(history=[True]*21,state=ns['COMPLETE'])
-        self.assertTrue(ns['ota_safe']())
-        ns['completed_held']=True
-        self.assertFalse(ns['ota_safe']())
-        ns.update(completed_held=False,last_contact=True)
-        self.assertFalse(ns['ota_safe']())
 
     def test_scoring_identical_with_diagnostics_open_and_closed(self):
         results = []
@@ -221,7 +198,7 @@ class GameTests(unittest.TestCase):
         self.assertFalse(ns['web_status']()['complete'])
         self.assertFalse(ns['web_action']('undo'))
         self.samples(50, True, 18)
-        self.assertEqual(ns['state'], ns['COMPLETE'])
+        self.assertEqual(ns['state'], ns['LANDED'])
         self.assertEqual(ns['history'], [True] * 21)
         self.assertEqual(records.json.loads(Path(self.path).read_text())['best'], 21)
         self.samples(1500, False, 20)
@@ -237,7 +214,7 @@ class GameTests(unittest.TestCase):
         self.samples(1500, False, 12)
         self.samples(50, False, 25)
         self.samples(50, False, 155)
-        self.assertEqual(ns['state'], ns['COMPLETE'])
+        self.assertEqual(ns['state'], ns['WAIT_RESET'])
         self.assertEqual((ns['hits'], ns['misses']), (20, 1))
         self.assertTrue(ns['web_action']('reset'))
         self.assertEqual(ns['records'].values, (20, 20))
@@ -253,12 +230,12 @@ class GameTests(unittest.TestCase):
         for _ in range(3):
             self.samples(1500, True, 10)
             self.samples(1500, False, 10)
-        self.assertEqual(ns['history'], [])
+        self.assertEqual(len(ns['history']),21,'physical taps must not restart')
         self.assertEqual(ns['records'].values, (10, 1))
 
-    def check_rollover(self, final):
+    def check_continuation(self, final):
         ns = self.ns
-        ns['web'] = None  # No browser or networking is needed for rollover.
+        ns['web'] = None  # Continuation works without a browser or Wi-Fi.
         ns.update(history=[True] * 20, hits=20, throws=20, state=ns['HELD'])
         ns['records'].observe(ns['history'])
         self.samples(50, False, 25)
@@ -280,33 +257,37 @@ class GameTests(unittest.TestCase):
             self.samples(1500, False, 22)
         # For regrab, this is the release of the ring already caught on shot 21.
         self.samples(50, False, 25)
-        self.assertEqual((ns['throws'], ns['hits'], ns['misses']), (1, 0, 0))
+        self.assertEqual((ns['throws'], ns['hits'], ns['misses']), (22, best, 21-best))
         self.assertEqual(ns['state'], ns['IN_FLIGHT'])
-        self.assertEqual(ns['history'], [])
-        self.assertFalse(ns['web_status']()['complete'])
+        self.assertEqual(len(ns['history']),21)
+        self.assertTrue(ns['web_status']()['complete'])
         self.assertEqual(ns['web_status']()['last_completed'], completed)
         self.samples(50, False, 155)
-        self.assertEqual((ns['throws'], ns['misses']), (1, 1))
-        self.assertEqual(ns['history'], [False])
+        self.assertEqual((ns['throws'], ns['misses']), (22,22-best))
+        self.assertEqual(len(ns['history']),22)
+        self.assertFalse(ns['history'][-1])
         self.assertTrue(ns['web_action']('undo'))
-        self.assertEqual(ns['throws'], 0)
+        self.assertEqual(ns['throws'],21)
         self.assertEqual(ns['last_completed'], completed)
         self.assertEqual(ns['records'].values[0], best)
         for _ in range(3):
             self.samples(1500, True, 10)
             self.samples(1500, False, 10)
-        self.assertEqual(ns['history'], [])
+        self.assertEqual(len(ns['history']),21,'triple taps must not clear the session')
         self.assertEqual(ns['last_completed'], completed)
+        self.assertTrue(ns['web_action']('reset'))
+        self.assertEqual(ns['throws'],0)
+        self.assertEqual(ns['history'],[])
         self.assertEqual(ns['records'].values[0], best)
 
     def test_offline_20_21_22_hit(self):
-        self.check_rollover('hit')
+        self.check_continuation('hit')
 
     def test_offline_20_21_22_regrab(self):
-        self.check_rollover('regrab')
+        self.check_continuation('regrab')
 
     def test_offline_20_21_22_timeout(self):
-        self.check_rollover('timeout')
+        self.check_continuation('timeout')
 
     def test_undo_completion_restores_previous_archive_and_record_baseline(self):
         ns = self.ns
@@ -322,3 +303,126 @@ class GameTests(unittest.TestCase):
         self.assertEqual(ns['records'].values, (10, 20))
         self.samples(50, False, 25)
         self.assertEqual(records.json.loads(Path(self.path).read_text())['best'], 10)
+
+    def test_long_session_has_bounded_history_and_correct_undo(self):
+        ns=self.ns;ns['web']=None
+        for throw in range(1,151):
+            ns.update(state=ns['IN_FLIGHT'],throw_started=self.now,throws=throw)
+            self.samples(50,False,151)
+        self.assertEqual((ns['throws'],ns['hits'],ns['misses']),(150,0,150))
+        self.assertEqual(len(ns['history']),128)
+        self.assertEqual(len(ns['record_history']),21)
+        self.assertEqual(ns['web_status']()['history_start'],22)
+        self.assertTrue(ns['web_action']('undo'))
+        self.assertEqual((ns['throws'],ns['misses']),(149,149))
+        self.assertEqual(ns['web_status']()['history_start'],22)
+        self.assertEqual(ns['last_completed']['throws'],21)
+        self.assertTrue(ns['ota_safe']())
+        ns['web_action']('reset')
+        self.assertEqual((ns['throws'],ns['hits'],ns['misses']),(0,0,0))
+        self.assertTrue(ns['web_status']()['continuous'])
+
+    def test_bootsel_debounces_resets_and_enters_attract_once_per_press(self):
+        ns=self.ns;pressed=[False];calls=[]
+        reset=ns['reset_game']
+        def tracked(**kwargs):calls.append(kwargs);reset(**kwargs)
+        ns.update(read_reset_button=lambda:pressed[0],reset_game=tracked,
+                  history=[True,False],throws=2,hits=1,misses=1,state=ns['IN_FLIGHT'])
+        ns['records'].observe(ns['history']);before=ns['records'].values
+        pressed[0]=True;ns['poll_reset_button'](0)
+        ns['poll_reset_button'](30);self.assertEqual(calls,[])
+        pressed[0]=False;ns['poll_reset_button'](35)
+        pressed[0]=True;ns['poll_reset_button'](40);ns['poll_reset_button'](100)
+        self.assertEqual(calls,[{'flash':False,'attract':True}])
+        self.assertEqual((ns['throws'],ns['hits'],ns['misses']),(0,0,0))
+        self.assertEqual(ns['records'].values,before)
+        self.assertEqual(ns['state'],ns['WAIT_RELEASE'])
+        self.assertGreaterEqual(self.now-ns['last_activity'],ns['ATTRACT_IDLE_MS'])
+        ns['poll_reset_button'](1000);self.assertEqual(len(calls),1)
+        pressed[0]=False;ns['poll_reset_button'](1010);ns['poll_reset_button'](1070)
+        pressed[0]=True;ns['poll_reset_button'](1080);ns['poll_reset_button'](1140)
+        self.assertEqual(len(calls),2)
+
+    def test_bootsel_absent_or_failing_never_stops_scoring(self):
+        ns=self.ns;ns['read_reset_button']=None;ns['poll_reset_button'](0)
+        def broken():raise OSError('unavailable')
+        ns['read_reset_button']=broken;ns['poll_reset_button'](100)
+        self.assertIsNone(ns['read_reset_button'])
+        self.samples(1500,False,12);self.samples(50,False,25);self.samples(50,False,155)
+        self.assertEqual(ns['misses'],1)
+
+    def test_attract_hook_removal_arms_first_throw_without_extra_grab(self):
+        ns = self.ns
+        for cap in (1500, 50):
+            ns['reset_game'](flash=False, attract=True)
+            self.samples(None, True, 50)
+            self.assertTrue(ns['hooked'])
+            self.assertTrue(ns['is_attracting'](self.now))
+            self.samples(cap, False, 8)
+            self.assertEqual(ns['state'], ns['HELD'])
+            self.assertFalse(ns['is_attracting'](self.now))
+            self.assertEqual((ns['throws'], ns['hits'], ns['misses']), (0, 0, 0))
+            self.samples(50, False, 25)
+            self.assertEqual(ns['throws'], 1)
+            self.samples(None, True, 25)
+            self.assertEqual((ns['throws'], ns['hits'], ns['misses']), (1, 1, 0))
+
+    def test_attract_hook_contact_glitch_does_not_start_game(self):
+        ns = self.ns
+        ns['reset_game'](flash=False, attract=True)
+        self.samples(None, True, 25)
+        self.samples(1500, False, 2)
+        self.samples(None, True, 25)
+        self.assertEqual(ns['state'], ns['WAIT_RELEASE'])
+        self.assertTrue(ns['is_attracting'](self.now))
+        self.assertEqual(ns['throws'], 0)
+
+    def test_debug_distinguishes_contact_from_hooked_and_reports_miss_path(self):
+        ns=self.ns
+        self.samples(50,True,5)
+        self.assertTrue(ns['sensor_status']()['hook_contact'])
+        self.assertFalse(ns['sensor_status']()['hooked'])
+        self.samples(50,True,20)
+        self.assertTrue(ns['sensor_status']()['hooked'])
+        ns['reset_game'](flash=False)
+        self.samples(50,False,30);self.samples(1500,False,12)
+        self.samples(50,False,25);self.samples(50,False,155)
+        result=ns['sensor_status']()['last_resolution']
+        self.assertEqual(result['reason'],'MISS - TIMEOUT')
+        self.assertGreaterEqual(result['flight_ms'],ns['THROW_TIMEOUT_MS'])
+
+    def test_fast_first_hit_after_attract_counts_once_and_advances_slot(self):
+        ns = self.ns
+        ns['reset_game'](flash=False, attract=True)
+        self.samples(50, False, 25)
+        self.samples(1500, False, 12)
+        self.assertEqual(ns['state'], ns['HELD'])
+        self.samples(50, False, 5)  # Flight shorter than release debounce.
+        self.samples(50, True, 25)
+        self.assertEqual((ns['throws'], ns['hits'], ns['misses']), (1, 1, 0))
+        self.assertEqual(ns['state'], ns['LANDED'])
+        self.assertEqual(ns['history'], [True])
+        self.assertEqual((ns['hits'] + ns['misses']) % ns['SCORE_PIXELS'], 1)
+        self.samples(50, True, 50)
+        self.assertEqual((ns['throws'], ns['hits']), (1, 1))
+        self.samples(50, False, 35)
+        self.samples(1500, False, 12)
+        self.samples(50, False, 25)
+        self.samples(50, True, 25)
+        self.assertEqual((ns['throws'], ns['hits'], ns['misses']), (2, 2, 0))
+
+    def test_hook_after_confirmed_grab_without_release_sample_counts_hit(self):
+        ns = self.ns
+        ns['state'] = ns['READY']
+        self.samples(1500, False, 12)
+        self.samples(None, True, 25)
+        self.assertEqual((ns['throws'], ns['hits'], ns['misses']), (1, 1, 0))
+
+    def test_idle_hook_does_not_score_or_leave_attract(self):
+        ns = self.ns
+        for state in (ns['WAIT_RELEASE'], ns['READY']):
+            ns['reset_game'](flash=False, attract=True)
+            ns['state'] = state
+            self.samples(None, True, 50)
+            self.assertEqual((ns['throws'], ns['hits'], ns['misses']), (0, 0, 0))
+            self.assertTrue(ns['is_attracting'](self.now))
